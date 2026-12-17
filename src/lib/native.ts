@@ -7,6 +7,15 @@ export async function readPdf(path: string): Promise<Uint8Array> {
   return new Uint8Array(await invoke<ArrayBuffer>("read_pdf", { path }));
 }
 
+/** Mirrors `OpenError` in src-tauri/src/pdf.rs. */
+export type OpenError =
+  | { kind: "notFound" | "permissionDenied" | "invalidPassword" }
+  | { kind: "io" | "damaged"; message: string };
+
+export async function decryptPdf(path: string, password: string): Promise<Uint8Array> {
+  return new Uint8Array(await invoke<ArrayBuffer>("decrypt_pdf", { path, password }));
+}
+
 export async function writePdf(path: string, bytes: Uint8Array): Promise<void> {
   await invoke("write_pdf", bytes, { headers: { "x-path": encodeURIComponent(path) } });
 }
@@ -34,7 +43,7 @@ export function onFileDrop(onState: (s: DropState) => void, onDrop: (paths: stri
     else if (p.type === "leave") onState("idle");
     else if (p.type === "drop") {
       onState("idle");
-      onDrop(p.paths.filter((x) => x.toLowerCase().endsWith(".pdf")));
+      onDrop(p.paths);
     }
   });
 }

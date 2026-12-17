@@ -1,7 +1,11 @@
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { initialState, keptPages, reducer } from "./lib/model";
-import { EncryptedPdfError, loadPdf, mergePages, unloadPdf } from "./lib/pdf";
-import { basename, isMac, startupFiles, onFileDrop, pickPdfs, pickSavePath, readPdf, reveal, writePdf } from "./lib/native";
+import { loadPdf, mergePages, unloadPdf } from "./lib/pdf";
+import { basename, isMac, startupFiles, onFileDrop, pickPdfs, pickSavePath, reveal, writePdf } from "./lib/native";
+import { openPdf, type OpenResult } from "./lib/open";
+import type { PDFDocument } from "pdf-lib";
+import { IssueList, type Issue } from "./components/IssueList";
+import { PasswordSheet } from "./components/PasswordSheet";
 import { PageGrid } from "./components/PageGrid";
 import { SourceList } from "./components/SourceList";
 import "./App.css";
@@ -19,32 +23,67 @@ export default function App() {
   useEffect(() => localStorage.setItem("thumbWidth", String(thumbWidth)), [thumbWidth]);
   const toastTimer = useRef<number | undefined>(undefined);
 
-  const showToast = useCallback((t: Toast) => {
+  const showToast = (t: Toast) => {
     setToast(t);
     window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), t.kind === "error" ? 8000 : 6000);
+    if (t.kind === "saved") toastTimer.current = window.setTimeout(() => setToast(null), 6000);
+  };
+
+  const [issues, setIssues] = useState<Issue[]>([]);
+  const [locked, setLocked] = useState<string[]>([]);
+  const addIssues = (more: Issue[]) => more.length && setIssues((prev) => [...prev, ...more]);
+
+  /** Registers a successfully opened file; a renderer failure still counts as a damaged file. */
+  const addDoc = useCallback(async (path: string, bytes: Uint8Array, doc: PDFDocument): Promise<Issue | null> => {
+    const id = crypto.randomUUID();
+    try {
+      const pageCount = await loadPdf(id, bytes, doc);
+      dispatch({ type: "add", doc: { id, name: basename(path), path, pageCount, color: nextColor++ } });
+      return null;
+    } catch (e) {
+      console.error(`Failed to render ${path}`, e);
+      unloadPdf(id);
+      return { name: basename(path), reason: "is damaged and can't be opened" };
+    }
   }, []);
 
   const addFiles = useCallback(
     async (paths: string[]) => {
-      const failures: string[] = [];
+      const found: Issue[] = [];
+      const needPassword: string[] = [];
       for (const path of paths) {
         const name = basename(path);
-        setBusy(`Opening ${name}…`);
-        try {
-          const id = crypto.randomUUID();
-          const pageCount = await loadPdf(id, await readPdf(path));
-          dispatch({ type: "add", doc: { id, name, path, pageCount, color: nextColor++ } });
-        } catch (e) {
-          console.error(`Failed to open ${path}`, e);
-          failures.push(e instanceof EncryptedPdfError ? `${name} is password-protected` : `${name} could not be opened`);
+        if (!name.toLowerCase().endsWith(".pdf")) {
+          found.push({ name, reason: "isn't a PDF file" });
+          continue;
         }
+        setBusy(`Opening ${name}…`);
+        const result: OpenResult = await openPdf(path);
+        if (result.status === "ok") {
+          const issue = await addDoc(path, result.bytes, result.doc);
+          if (issue) found.push(issue);
+        } else if (result.status === "locked") needPassword.push(path);
+        else if (result.status === "error") found.push({ name, reason: result.reason });
       }
       setBusy(null);
-      if (failures.length) showToast({ kind: "error", message: failures.join(" · ") });
+      addIssues(found);
+      if (needPassword.length) setLocked((prev) => [...prev, ...needPassword]);
     },
-    [showToast],
+    [addDoc],
   );
+
+  /** Resolves false for a wrong password so the sheet can ask again. */
+  const unlock = async (password: string): Promise<boolean> => {
+    const path = locked[0];
+    const result = await openPdf(path, password);
+    if (result.status === "wrongPassword") return false;
+    if (result.status === "ok") {
+      const issue = await addDoc(path, result.bytes, result.doc);
+      if (issue) addIssues([issue]);
+    } else if (result.status === "error") addIssues([{ name: basename(path), reason: result.reason }]);
+    setLocked((prev) => prev.slice(1));
+    return true;
+  };
 
   useEffect(() => {
     const unlisten = onFileDrop((s) => setDropping(s === "over"), addFiles);
@@ -184,6 +223,10 @@ export default function App() {
 
       {dropping && <div className="drop-overlay">Drop to add PDFs</div>}
       {busy && <div className="busy">{busy}</div>}
+      {issues.length > 0 && <IssueList issues={issues} onDismiss={() => setIssues([])} />}
+      {locked.length > 0 && (
+        <PasswordSheet name={basename(locked[0])} remaining={locked.length - 1} onUnlock={unlock} onSkip={() => setLocked((prev) => prev.slice(1))} />
+      )}
       {toast && (
         <div className="toast" data-kind={toast.kind} role="status">
           {toast.kind === "saved" ? (

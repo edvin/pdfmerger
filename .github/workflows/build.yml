@@ -46,6 +46,11 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Test
+        run: |
+          pnpm test
+          cargo test --manifest-path src-tauri/Cargo.toml
+
       # On tags (v*) this creates a draft GitHub release with the installers attached.
       # On other pushes it only builds; installers are uploaded as workflow artifacts below.
       - uses: tauri-apps/tauri-action@v0

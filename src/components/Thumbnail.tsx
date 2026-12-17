@@ -44,7 +44,11 @@ export function Thumbnail({ docId, pageIndex, rotation, width }: Props) {
   return (
     <div ref={ref} className="thumb" data-state={src ? "ready" : failed ? "failed" : "loading"}>
       {src && <img src={src} alt={`Page ${pageIndex + 1}`} draggable={false} />}
-      {failed && <span className="thumb-error">Can't render</span>}
+      {failed && (
+        <span className="thumb-error" title="This page is damaged and can't be previewed. It may not appear correctly in the merged PDF.">
+          No preview
+        </span>
+      )}
     </div>
   );
 }

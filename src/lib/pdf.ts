@@ -15,18 +15,15 @@ interface Loaded {
 /** Loaded documents, kept outside React state since they are large and not serialisable. */
 const docs = new Map<string, Loaded>();
 
-export class EncryptedPdfError extends Error {}
-
-export async function loadPdf(id: string, bytes: Uint8Array): Promise<number> {
-  let edit: PDFDocument;
-  try {
-    edit = await PDFDocument.load(bytes, { updateMetadata: false });
-  } catch (e) {
-    if (e instanceof Error && e.name === "EncryptedPDFError") throw new EncryptedPdfError("This PDF is password-protected");
-    throw e;
-  }
+/** Registers a document that passed `inspectPdf` and loads it into the renderer. */
+export async function loadPdf(id: string, bytes: Uint8Array, edit: PDFDocument): Promise<number> {
   // pdf.js transfers the buffer to its worker, so give it a copy.
-  const task = pdfjs.getDocument({ data: bytes.slice() });
+  const task = pdfjs.getDocument({
+    data: bytes.slice(),
+    standardFontDataUrl: "/pdfjs/standard_fonts/",
+    cMapUrl: "/pdfjs/cmaps/",
+    cMapPacked: true,
+  });
   const render = await task.promise;
   docs.set(id, { bytes, render, task, edit });
   return edit.getPageCount();

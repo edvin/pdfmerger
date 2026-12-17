@@ -1,12 +1,23 @@
+mod pdf;
+
+use pdf::OpenError;
 use std::path::PathBuf;
 use tauri::ipc::Response;
 
 /// Reads a PDF from disk and returns its raw bytes (sent as a binary IPC response).
 #[tauri::command]
-fn read_pdf(path: PathBuf) -> Result<Response, String> {
-    std::fs::read(&path)
+async fn read_pdf(path: PathBuf) -> Result<Response, OpenError> {
+    Ok(Response::new(std::fs::read(&path)?))
+}
+
+/// Reads an encrypted PDF and returns a decrypted copy, or `invalidPassword`.
+#[tauri::command]
+async fn decrypt_pdf(path: PathBuf, password: String) -> Result<Response, OpenError> {
+    let bytes = std::fs::read(&path)?;
+    tauri::async_runtime::spawn_blocking(move || pdf::decrypt(&bytes, &password))
+        .await
+        .map_err(|e| OpenError::Io { message: e.to_string() })?
         .map(Response::new)
-        .map_err(|e| format!("Could not read {}: {e}", path.display()))
 }
 
 /// Writes the merged PDF to the path the user picked in the save dialog.
@@ -68,7 +79,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![read_pdf, write_pdf, startup_files, dev_log])
+        .invoke_handler(tauri::generate_handler![read_pdf, decrypt_pdf, write_pdf, startup_files, dev_log])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
 }
