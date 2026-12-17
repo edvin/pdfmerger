@@ -27,6 +27,10 @@ jobs:
     runs-on: ${{ matrix.platform }}
     permissions:
       contents: write
+    env:
+      # Signing switches on per platform once its secrets exist; until then builds are unsigned.
+      HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE != '' }}
+      HAS_SSLCOM: ${{ secrets.SSLCOM_CREDENTIAL_ID != '' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -52,16 +56,54 @@ jobs:
           pnpm test
           cargo test --manifest-path src-tauri/Cargo.toml
 
+      # The Tauri bundler imports the certificate into a temporary keychain, signs, and notarizes
+      # when APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID are set. Variables are only exported when the
+      # certificate secret exists, so unsigned builds keep working.
+      - name: Enable macOS signing
+        if: runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true'
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: |
+          {
+            echo "APPLE_CERTIFICATE=$APPLE_CERTIFICATE"
+            echo "APPLE_CERTIFICATE_PASSWORD=$APPLE_CERTIFICATE_PASSWORD"
+            echo "APPLE_SIGNING_IDENTITY=Developer ID Application: Edvin Syse (T4R2B5AWVQ)"
+          } >> "$GITHUB_ENV"
+          if [ -n "$APPLE_ID" ] && [ -n "$APPLE_PASSWORD" ]; then
+            { echo "APPLE_ID=$APPLE_ID"; echo "APPLE_PASSWORD=$APPLE_PASSWORD"; echo "APPLE_TEAM_ID=T4R2B5AWVQ"; } >> "$GITHUB_ENV"
+          else
+            echo "::warning::APPLE_ID/APPLE_PASSWORD not set: the app is signed but not notarized"
+          fi
+
+      # Tauri runs scripts/sign-windows.py on the app .exe, the installers and the uninstaller.
+      - name: Enable Windows signing (SSL.com eSigner)
+        if: runner.os == 'Windows' && env.HAS_SSLCOM == 'true'
+        shell: bash
+        run: |
+          CST_DIR="$RUNNER_TEMP/codesigntool"
+          mkdir -p "$CST_DIR"
+          curl -fsSL https://github.com/SSLcom/CodeSignTool/releases/download/v1.3.0/CodeSignTool-v1.3.0.zip -o "$CST_DIR/cst.zip"
+          python -c "import zipfile,sys; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$CST_DIR/cst.zip" "$CST_DIR"
+          SCRIPT="$(cygpath -m "$GITHUB_WORKSPACE/scripts/sign-windows.py")"
+          CONF="$(cygpath -m "$RUNNER_TEMP/sign.conf.json")"
+          printf '{"bundle":{"windows":{"signCommand":{"cmd":"python","args":["%s","%%1"]}}}}' "$SCRIPT" > "$CONF"
+          cat "$CONF"
+          { echo "CODESIGNTOOL_DIR=$(cygpath -m "$CST_DIR")"; echo "SIGN_ARGS=--config $CONF"; } >> "$GITHUB_ENV"
+
       # On tags (v*) this creates a draft GitHub release with the installers attached.
       # On other pushes it only builds; installers are uploaded as workflow artifacts below.
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Code signing (add these secrets later to sign/notarize):
-          # APPLE_CERTIFICATE, APPLE_CERTIFICATE_PASSWORD, APPLE_SIGNING_IDENTITY,
-          # APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID
+          SSLCOM_USERNAME: ${{ secrets.SSLCOM_USERNAME }}
+          SSLCOM_PASSWORD: ${{ secrets.SSLCOM_PASSWORD }}
+          SSLCOM_CREDENTIAL_ID: ${{ secrets.SSLCOM_CREDENTIAL_ID }}
+          SSLCOM_TOTP_SECRET: ${{ secrets.SSLCOM_TOTP_SECRET }}
         with:
-          args: ${{ matrix.args }}
+          args: ${{ matrix.args }} ${{ env.SIGN_ARGS }}
           tagName: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
           releaseName: 'PDF Merger ${{ github.ref_name }}'
           releaseDraft: true
@@ -75,3 +117,17 @@ jobs:
             src-tauri/target/**/release/bundle/msi/*.msi
             src-tauri/target/**/release/bundle/nsis/*.exe
           if-no-files-found: error
+
+      - name: Verify signatures
+        if: (runner.os == 'macOS' && env.HAS_APPLE_CERT == 'true') || (runner.os == 'Windows' && env.HAS_SSLCOM == 'true')
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then
+            APP=$(find src-tauri/target -path '*/bundle/macos/*.app' -maxdepth 6 | head -1)
+            codesign --verify --deep --strict --verbose=2 "$APP"
+            spctl --assess --type execute --verbose "$APP" || echo "::warning::Gatekeeper rejected the app (not notarized?)"
+          else
+            find src-tauri/target -path '*/release/bundle/*' \( -name '*.exe' -o -name '*.msi' \) | while read -r f; do
+              powershell -NoProfile -Command "\$s = Get-AuthenticodeSignature '$f'; Write-Host \$s.Status '$f'; if (\$s.Status -ne 'Valid') { exit 1 }"
+            done
+          fi
